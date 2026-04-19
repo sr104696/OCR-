@@ -158,8 +158,16 @@ if __name__ == "__main__":
     import uvicorn
     import webbrowser
     import threading
+    import socket
 
+    # Find an open port starting from 8000
     port = 8000
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(('127.0.0.1', port)) != 0:
+                break
+            port += 1
+
     url = f"http://127.0.0.1:{port}"
 
     def open_browser():
