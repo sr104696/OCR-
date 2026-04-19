@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Local PDF OCR
+Comment=Process PDFs with OCRmyPDF
+Exec=python3 /absolute/path/to/ocr_pdf.py
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;Office;

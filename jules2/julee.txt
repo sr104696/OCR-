@@ -1,0 +1,672 @@
+import threading
+import os
+import sys
+import customtkinter as ctk
+from tkinter import filedialog, messagebox
+from pdf_utils import has_text_layer, extract_text
+from ocr_engine import run_ocr
+import shutil
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    DND_AVAILABLE = True
+except ImportError:
+    DND_AVAILABLE = False
+
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
+
+BASE = TkinterDnD.Tk if DND_AVAILABLE else ctk.CTk
+
+class App(BASE):
+    def __init__(self):
+        super().__init__()
+        self.title("PDF OCR Tool")
+        self.geometry("820x560")
+        self.resizable(True, True)
+        self.input_path = None
+        self.output_dir = None
+        self._build_ui()
+
+    def _build_ui(self):
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(3, weight=1)
+
+        # ── Top: Drop zone / file picker ──
+        self.drop_frame = ctk.CTkFrame(self, height=90, corner_radius=12,
+                                        border_width=2, border_color="#3a7ebf")
+        self.drop_frame.grid(row=0, column=0, padx=20, pady=(18, 6), sticky="ew")
+        self.drop_frame.grid_columnconfigure(0, weight=1)
+
+        self.drop_label = ctk.CTkLabel(
+            self.drop_frame,
+            text="Drag & Drop a PDF here  —  or  —  click Browse" if DND_AVAILABLE
+            else "Click Browse to select a PDF",
+            font=ctk.CTkFont(size=14),
+        )
+        self.drop_label.grid(row=0, column=0, pady=8)
+
+        self.browse_btn = ctk.CTkButton(
+            self.drop_frame, text="Browse PDF", width=140,
+            command=self._browse_pdf
+        )
+        self.browse_btn.grid(row=1, column=0, pady=(0, 10))
+
+        if DND_AVAILABLE:
+            self.drop_frame.drop_target_register(DND_FILES)
+            self.drop_frame.dnd_bind("<<Drop>>", self._on_drop)
+
+        # ── Row 1: Output folder + selected file ──
+        row1 = ctk.CTkFrame(self, fg_color="transparent")
+        row1.grid(row=1, column=0, padx=20, pady=4, sticky="ew")
+        row1.grid_columnconfigure(1, weight=1)
+
+        self.out_btn = ctk.CTkButton(row1, text="Output Folder", width=140,
+                                      command=self._pick_output)
+        self.out_btn.grid(row=0, column=0, padx=(0, 10))
+
+        self.out_label = ctk.CTkLabel(row1, text="(same folder as PDF)",
+                                       anchor="w", font=ctk.CTkFont(size=12))
+        self.out_label.grid(row=0, column=1, sticky="ew")
+
+        self.file_label = ctk.CTkLabel(self, text="No file selected.",
+                                        anchor="w", font=ctk.CTkFont(size=12))
+        self.file_label.grid(row=2, column=0, padx=22, sticky="ew")
+
+        # ── Row 3: Log box ──
+        self.log_box = ctk.CTkTextbox(self, state="disabled",
+                                       font=ctk.CTkFont(family="Courier", size=12))
+        self.log_box.grid(row=3, column=0, padx=20, pady=6, sticky="nsew")
+
+        # ── Row 4: Progress bar ──
+        self.progress = ctk.CTkProgressBar(self, mode="indeterminate")
+        self.progress.grid(row=4, column=0, padx=20, pady=(0, 6), sticky="ew")
+        self.progress.set(0)
+
+        # ── Row 5: Buttons ──
+        btn_row = ctk.CTkFrame(self, fg_color="transparent")
+        btn_row.grid(row=5, column=0, padx=20, pady=(0, 16), sticky="ew")
+        btn_row.grid_columnconfigure((0, 1), weight=1)
+
+        self.run_btn = ctk.CTkButton(btn_row, text="Run OCR", state="disabled",
+                                      command=self._start_ocr, width=180,
+                                      fg_color="#2d7d46", hover_color="#235f35")
+        self.run_btn.grid(row=0, column=0, padx=(0, 8))
+
+        self.open_btn = ctk.CTkButton(btn_row, text="Open Output Folder",
+                                       command=self._open_output, width=180,
+                                       state="disabled")
+        self.open_btn.grid(row=0, column=1, padx=(8, 0))
+
+    # ── Handlers ──
+
+    def _browse_pdf(self):
+        path = filedialog.askopenfilename(
+            title="Select PDF", filetypes=[("PDF files", "*.pdf")]
+        )
+        if path:
+            self._set_input(path)
+
+    def _on_drop(self, event):
+        path = event.data.strip().strip("{}")
+        if path.lower().endswith(".pdf"):
+            self._set_input(path)
+        else:
+            messagebox.showerror("Wrong file type", "Please drop a PDF file.")
+
+    def _set_input(self, path):
+        self.input_path = path
+        self.file_label.configure(text=f"Selected: {os.path.basename(path)}")
+        if not self.output_dir:
+            self.out_label.configure(text=os.path.dirname(path) or ".")
+        self.run_btn.configure(state="normal")
+        self.open_btn.configure(state="disabled")
+        self._log_clear()
+
+    def _pick_output(self):
+        d = filedialog.askdirectory(title="Select Output Folder")
+        if d:
+            self.output_dir = d
+            self.out_label.configure(text=d)
+
+    def _start_ocr(self):
+        if not self.input_path:
+            return
+        out = self.output_dir or os.path.dirname(self.input_path) or "."
+        self.output_dir = out
+        self.run_btn.configure(state="disabled")
+        self.open_btn.configure(state="disabled")
+        self.progress.configure(mode="indeterminate")
+        self.progress.start()
+        threading.Thread(target=self._ocr_worker, args=(self.input_path, out),
+                         daemon=True).start()
+
+    def _ocr_worker(self, input_path, out_dir):
+        stem = os.path.splitext(os.path.basename(input_path))[0]
+        ocr_pdf = os.path.join(out_dir, f"{stem}_ocr.pdf")
+        txt_out = os.path.join(out_dir, f"{stem}_text.txt")
+
+        self._log("─" * 60)
+        self._log(f"Input : {input_path}")
+        self._log(f"Output: {out_dir}")
+        self._log("─" * 60)
+
+        # Step 1: Check for existing text layer
+        self._log("[Step 1] Checking for existing text layer...")
+        try:
+            has_text = has_text_layer(input_path)
+        except Exception as e:
+            self._error(f"Failed to open PDF: {e}")
+            return
+
+        if has_text:
+            self._log("  ✓ Text layer detected — skipping OCR.")
+            shutil.copy2(input_path, ocr_pdf)
+            self._log(f"  Copied original PDF → {os.path.basename(ocr_pdf)}")
+        else:
+            self._log("  No text layer — running OCRmyPDF...")
+            run_ocr(
+                input_path,
+                ocr_pdf,
+                self._log,
+                lambda: self._on_ocr_done(ocr_pdf, txt_out),
+                self._error
+            )
+            return
+
+        self._on_ocr_done(ocr_pdf, txt_out)
+
+    def _on_ocr_done(self, ocr_pdf, txt_out):
+        self._log("\n[Step 3] Extracting text...")
+        try:
+            pages = extract_text(
+                ocr_pdf,
+                txt_out,
+                lambda cur, tot: self._log(f"  Extracted page {cur} / {tot}")
+            )
+            self._log("\n✓ Complete.")
+            self._log(f"Files saved to: {os.path.dirname(txt_out)}")
+
+            # Update UI
+            self.progress.stop()
+            self.progress.configure(mode="determinate")
+            self.progress.set(1)
+            self.run_btn.configure(state="normal")
+            self.open_btn.configure(state="normal")
+        except Exception as e:
+            self._error(f"Text extraction failed: {e}")
+
+    def _log(self, msg):
+        def update():
+            self.log_box.configure(state="normal")
+            self.log_box.insert("end", msg + "\n")
+            self.log_box.see("end")
+            self.log_box.configure(state="disabled")
+        self.after(0, update)
+
+    def _log_clear(self):
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", "end")
+        self.log_box.configure(state="disabled")
+
+    def _error(self, msg):
+        self._log(f"\n[ERROR] {msg}")
+        self.progress.stop()
+        self.progress.configure(mode="determinate")
+        self.progress.set(0)
+        self.run_btn.configure(state="normal")
+
+    def _open_output(self):
+        if not self.output_dir:
+            return
+        if sys.platform == "win32":
+            os.startfile(self.output_dir)
+        elif sys.platform == "darwin":
+            import subprocess
+            subprocess.Popen(["open", self.output_dir])
+        else:
+            import subprocess
+            subprocess.Popen(["xdg-open", self.output_dir])
+
+if __name__ == "__main__":
+    app = App()
+    app.mainloop()
+import subprocess
+import threading
+
+def run_ocr(input_path, output_path, log_callback, done_callback, error_callback):
+    def worker():
+        cmd = [
+            "ocrmypdf",
+            "--language", "eng",
+            "--output-type", "pdf",
+            "--deskew",
+            "--clean",
+            "--optimize", "1",
+            "--quiet",
+            input_path,
+            output_path
+        ]
+        
+        try:
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                universal_newlines=True
+            )
+            
+            for line in process.stdout:
+                if line:
+                    log_callback(line.rstrip())
+                    
+            process.wait()
+            
+            if process.returncode == 0:
+                done_callback()
+            else:
+                error_callback(f"OCRmyPDF failed with return code {process.returncode}")
+                
+        except Exception as e:
+            error_callback(f"Failed to execute OCRmyPDF: {e}")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+import fitz  # PyMuPDF
+
+def has_text_layer(pdf_path: str, threshold: int = 100) -> bool:
+    total_chars = 0
+    with fitz.open(pdf_path) as doc:
+        for page in doc:
+            text = page.get_text()
+            total_chars += len(text.strip())
+            if total_chars > threshold:
+                return True
+    return False
+
+def extract_text(pdf_path: str, output_txt_path: str, page_callback=None) -> int:
+    with fitz.open(pdf_path) as doc:
+        total_pages = len(doc)
+        with open(output_txt_path, "w", encoding="utf-8") as f:
+            for page_num, page in enumerate(doc, start=1):
+                text = page.get_text()
+                f.write(f"--- Page {page_num} ---\n")
+                f.write(text)
+                f.write("\n\n")
+                if page_callback:
+                    page_callback(page_num, total_pages)
+        return total_pages
+customtkinter>=5.2.0
+ocrmypdf>=16.0.0
+PyMuPDF>=1.24.0
+tkinterdnd2>=0.3.0
+# PDF OCR Tool
+
+A desktop OCR app. It detects if a PDF has a text layer, and if not, runs OCR via OCRmyPDF. It extracts text via PyMuPDF and outputs a searchable PDF and `.txt` file.
+
+## Prerequisites
+
+- Python 3.10+
+- **Tesseract OCR** must be installed on your system.
+  - Windows: [UB-Mannheim Tesseract](https://github.com/UB-Mannheim/tesseract/wiki)
+  - macOS: `brew install tesseract`
+  - Linux: `sudo apt-get install tesseract-ocr`
+- Ghostscript (required by `ocrmypdf`)
+
+## Setup
+
+1. `pip install -r requirements.txt`
+2. `python main.py`
+
+*Note: The tkinterdnd2 package enables drag-and-drop. If it fails, the app degrades gracefully to a Browse button.*
+import os
+import zipfile
+import pathlib
+
+FILES = {
+    "main.py": '''# main.py 
+import threading 
+import os 
+import sys 
+import customtkinter as ctk 
+from tkinter import filedialog, messagebox 
+from pdf_utils import has_text_layer, extract_text 
+from ocr_engine import run_ocr 
+import shutil 
+ 
+try: 
+    from tkinterdnd2 import DND_FILES, TkinterDnD 
+    DND_AVAILABLE = True 
+except ImportError: 
+    DND_AVAILABLE = False 
+ 
+ctk.set_appearance_mode("dark") 
+ctk.set_default_color_theme("blue") 
+ 
+BASE = TkinterDnD.Tk if DND_AVAILABLE else ctk.CTk 
+ 
+class App(BASE): 
+    def __init__(self): 
+        super().__init__() 
+        self.title("PDF OCR Tool") 
+        self.geometry("820x560") 
+        self.resizable(True, True) 
+        self.input_path = None 
+        self.output_dir = None 
+        self._build_ui() 
+ 
+    def _build_ui(self): 
+        self.grid_columnconfigure(0, weight=1) 
+        self.grid_rowconfigure(3, weight=1) 
+ 
+        self.drop_frame = ctk.CTkFrame(self, height=90, corner_radius=12, 
+                                        border_width=2, border_color="#3a7ebf") 
+        self.drop_frame.grid(row=0, column=0, padx=20, pady=(18, 6), sticky="ew") 
+        self.drop_frame.grid_columnconfigure(0, weight=1) 
+ 
+        self.drop_label = ctk.CTkLabel( 
+            self.drop_frame, 
+            text="Drag & Drop a PDF here  —  or  —  click Browse" if DND_AVAILABLE 
+            else "Click Browse to select a PDF", 
+            font=ctk.CTkFont(size=14), 
+        ) 
+        self.drop_label.grid(row=0, column=0, pady=8) 
+ 
+        self.browse_btn = ctk.CTkButton( 
+            self.drop_frame, text="Browse PDF", width=140, 
+            command=self._browse_pdf 
+        ) 
+        self.browse_btn.grid(row=1, column=0, pady=(0, 10)) 
+ 
+        if DND_AVAILABLE: 
+            self.drop_frame.drop_target_register(DND_FILES) 
+            self.drop_frame.dnd_bind("<<Drop>>", self._on_drop) 
+ 
+        row1 = ctk.CTkFrame(self, fg_color="transparent") 
+        row1.grid(row=1, column=0, padx=20, pady=4, sticky="ew") 
+        row1.grid_columnconfigure(1, weight=1) 
+ 
+        self.out_btn = ctk.CTkButton(row1, text="Output Folder", width=140, 
+                                      command=self._pick_output) 
+        self.out_btn.grid(row=0, column=0, padx=(0, 10)) 
+ 
+        self.out_label = ctk.CTkLabel(row1, text="(same folder as PDF)", 
+                                       anchor="w", font=ctk.CTkFont(size=12)) 
+        self.out_label.grid(row=0, column=1, sticky="ew") 
+ 
+        self.file_label = ctk.CTkLabel(self, text="No file selected.", 
+                                        anchor="w", font=ctk.CTkFont(size=12)) 
+        self.file_label.grid(row=2, column=0, padx=22, sticky="ew") 
+ 
+        self.log_box = ctk.CTkTextbox(self, state="disabled", 
+                                       font=ctk.CTkFont(family="Courier", size=12)) 
+        self.log_box.grid(row=3, column=0, padx=20, pady=6, sticky="nsew") 
+ 
+        self.progress = ctk.CTkProgressBar(self, mode="indeterminate") 
+        self.progress.grid(row=4, column=0, padx=20, pady=(0, 6), sticky="ew") 
+        self.progress.set(0) 
+ 
+        btn_row = ctk.CTkFrame(self, fg_color="transparent") 
+        btn_row.grid(row=5, column=0, padx=20, pady=(0, 16), sticky="ew") 
+        btn_row.grid_columnconfigure((0, 1), weight=1) 
+ 
+        self.run_btn = ctk.CTkButton(btn_row, text="Run OCR", state="disabled", 
+                                      command=self._start_ocr, width=180, 
+                                      fg_color="#2d7d46", hover_color="#235f35") 
+        self.run_btn.grid(row=0, column=0, padx=(0, 8)) 
+ 
+        self.open_btn = ctk.CTkButton(btn_row, text="Open Output Folder", 
+                                       command=self._open_output, width=180, 
+                                       state="disabled") 
+        self.open_btn.grid(row=0, column=1, padx=(8, 0)) 
+ 
+    def _browse_pdf(self): 
+        path = filedialog.askopenfilename( 
+            title="Select PDF", filetypes=[("PDF files", "*.pdf")] 
+        ) 
+        if path: 
+            self._set_input(path) 
+ 
+    def _on_drop(self, event): 
+        path = event.data.strip().strip("{}") 
+        if path.lower().endswith(".pdf"): 
+            self._set_input(path) 
+        else: 
+            messagebox.showerror("Wrong file type", "Please drop a PDF file.") 
+ 
+    def _set_input(self, path): 
+        self.input_path = path 
+        self.file_label.configure(text=f"Selected: {os.path.basename(path)}") 
+        if not self.output_dir: 
+            self.out_label.configure(text=os.path.dirname(path) or ".") 
+        self.run_btn.configure(state="normal") 
+        self.open_btn.configure(state="disabled") 
+        self._log_clear() 
+ 
+    def _pick_output(self): 
+        d = filedialog.askdirectory(title="Select Output Folder") 
+        if d: 
+            self.output_dir = d 
+            self.out_label.configure(text=d) 
+ 
+    def _start_ocr(self): 
+        if not self.input_path: 
+            return 
+        out = self.output_dir or os.path.dirname(self.input_path) or "." 
+        self.output_dir = out 
+        self.run_btn.configure(state="disabled") 
+        self.open_btn.configure(state="disabled") 
+        self.progress.configure(mode="indeterminate") 
+        self.progress.start() 
+        threading.Thread(target=self._ocr_worker, args=(self.input_path, out), 
+                         daemon=True).start() 
+ 
+    def _ocr_worker(self, input_path, out_dir): 
+        stem = os.path.splitext(os.path.basename(input_path))[0] 
+        ocr_pdf = os.path.join(out_dir, f"{stem}_ocr.pdf") 
+        txt_out = os.path.join(out_dir, f"{stem}_text.txt") 
+ 
+        self._log("─" * 60) 
+        self._log(f"Input : {input_path}") 
+        self._log(f"Output: {out_dir}") 
+        self._log("─" * 60) 
+ 
+        self._log("[Step 1] Checking for existing text layer...") 
+        try: 
+            has_text = has_text_layer(input_path) 
+        except Exception as e: 
+            self._error(f"Failed to open PDF: {e}") 
+            return 
+ 
+        if has_text: 
+            self._log("  ✓ Text layer detected — skipping OCR.") 
+            shutil.copy2(input_path, ocr_pdf) 
+            self._log(f"  Copied original PDF → {os.path.basename(ocr_pdf)}") 
+        else: 
+            self._log("  No text layer — running OCRmyPDF...") 
+            run_ocr( 
+                input_path,
+                ocr_pdf,
+                self._log,
+                lambda: self._on_ocr_done(ocr_pdf, txt_out),
+                self._error
+            )
+            return
+            
+        self._on_ocr_done(ocr_pdf, txt_out)
+
+    def _on_ocr_done(self, ocr_pdf, txt_out):
+        self._log("\\n[Step 3] Extracting text...")
+        try:
+            pages = extract_text(
+                ocr_pdf,
+                txt_out,
+                lambda cur, tot: self._log(f"  Extracted page {cur} / {tot}")
+            )
+            self._log("\\n✓ Complete.")
+            self._log(f"Files saved to: {os.path.dirname(txt_out)}")
+            
+            self.progress.stop()
+            self.progress.configure(mode="determinate")
+            self.progress.set(1)
+            self.run_btn.configure(state="normal")
+            self.open_btn.configure(state="normal")
+        except Exception as e:
+            self._error(f"Text extraction failed: {e}")
+
+    def _log(self, msg):
+        def update():
+            self.log_box.configure(state="normal")
+            self.log_box.insert("end", msg + "\\n")
+            self.log_box.see("end")
+            self.log_box.configure(state="disabled")
+        self.after(0, update)
+
+    def _log_clear(self):
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", "end")
+        self.log_box.configure(state="disabled")
+
+    def _error(self, msg):
+        self._log(f"\\n[ERROR] {msg}")
+        self.progress.stop()
+        self.progress.configure(mode="determinate")
+        self.progress.set(0)
+        self.run_btn.configure(state="normal")
+
+    def _open_output(self):
+        if not self.output_dir:
+            return
+        if sys.platform == "win32":
+            os.startfile(self.output_dir)
+        elif sys.platform == "darwin":
+            import subprocess
+            subprocess.Popen(["open", self.output_dir])
+        else:
+            import subprocess
+            subprocess.Popen(["xdg-open", self.output_dir])
+
+if __name__ == "__main__":
+    app = App()
+    app.mainloop()''',
+    "ocr_engine.py": '''import subprocess
+import threading
+import sys
+
+def run_ocr(input_path, output_path, log_callback, done_callback, error_callback):
+    def worker():
+        cmd = [
+            "ocrmypdf",
+            "--language", "eng",
+            "--output-type", "pdf",
+            "--deskew",
+            "--clean",
+            "--optimize", "1",
+            "--quiet",
+            input_path,
+            output_path
+        ]
+        
+        try:
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                universal_newlines=True
+            )
+            
+            for line in process.stdout:
+                if line:
+                    log_callback(line.rstrip())
+                    
+            process.wait()
+            
+            if process.returncode == 0:
+                done_callback()
+            else:
+                error_callback(f"OCRmyPDF failed with return code {process.returncode}")
+                
+        except Exception as e:
+            error_callback(f"Failed to execute OCRmyPDF: {e}")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()''',
+    "pdf_utils.py": '''import fitz  # PyMuPDF
+
+def has_text_layer(pdf_path: str, threshold: int = 100) -> bool:
+    total_chars = 0
+    with fitz.open(pdf_path) as doc:
+        for page in doc:
+            text = page.get_text()
+            total_chars += len(text.strip())
+            if total_chars > threshold:
+                return True
+    return False
+
+def extract_text(pdf_path: str, output_txt_path: str, page_callback=None) -> int:
+    with fitz.open(pdf_path) as doc:
+        total_pages = len(doc)
+        with open(output_txt_path, "w", encoding="utf-8") as f:
+            for page_num, page in enumerate(doc, start=1):
+                text = page.get_text()
+                f.write(f"--- Page {page_num} ---\\n")
+                f.write(text)
+                f.write("\\n\\n")
+                if page_callback:
+                    page_callback(page_num, total_pages)
+        return total_pages''',
+    "requirements.txt": '''customtkinter>=5.2.0
+ocrmypdf>=16.0.0
+PyMuPDF>=1.24.0
+tkinterdnd2>=0.3.0''',
+    "README.md": '''# PDF OCR Tool
+
+A desktop OCR app. It detects if a PDF has a text layer, and if not, runs OCR via OCRmyPDF. It extracts text via PyMuPDF and outputs a searchable PDF and `.txt` file.
+
+## Prerequisites
+
+- Python 3.10+
+- **Tesseract OCR** must be installed on your system.
+  - Windows: [UB-Mannheim Tesseract](https://github.com/UB-Mannheim/tesseract/wiki)
+  - macOS: `brew install tesseract`
+  - Linux: `sudo apt-get install tesseract-ocr`
+- Ghostscript (required by `ocrmypdf`)
+
+## Setup
+
+1. `pip install -r requirements.txt`
+2. `python main.py`
+
+*Note: The tkinterdnd2 package enables drag-and-drop. If it fails, the app degrades gracefully to a Browse button.*'''
+}
+
+def main():
+    out_dir = pathlib.Path("ocr_app")
+    out_dir.mkdir(exist_ok=True)
+    
+    print(f"Creating files in ./{out_dir}/...")
+    for filename, content in FILES.items():
+        filepath = out_dir / filename
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(content)
+        print(f"  Created {filename} ({len(content)} bytes)")
+        
+    zip_path = pathlib.Path("ocr_app.zip")
+    print(f"\\nCreating {zip_path}...")
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for filename in FILES.keys():
+            filepath = out_dir / filename
+            zf.write(filepath, arcname=f"ocr_app/{filename}")
+            
+    print(f"\\nSuccess! Created ocr_app.zip ({zip_path.stat().st_size} bytes)")
+
+if __name__ == "__main__":
+    main()
+Quick Start
+Save the above block as build_zip.py.
+Run python build_zip.py to generate all files into the ocr_app directory and package them into ocr_app.zip.
+Go into the ocr_app directory, install requirements with pip install -r requirements.txt, and run the app with python main.py.
